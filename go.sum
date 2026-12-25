@@ -1,0 +1,4 @@
+github.com/10wvw01/node-scheduler/common v0.0.0-20261225150132-c8cabe50e311 h1:0uXUbghE1gcZ2VurrtzVJ5UsvOj1Mf1JfIXR/NGUBho=
+github.com/10wvw01/node-scheduler/common v0.0.0-20261225150132-c8cabe50e311/go.mod h1:Yk88VzHjNqzUQSUscAXC9sf+asgqNdjiVjn6x1LUp3w=
+golang.org/x/sys v0.33.0 h1:q3i8TbbEz+JRD9ywIRlyRAQbM0qF7hu24q3teo2hbuw=
+golang.org/x/sys v0.33.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
