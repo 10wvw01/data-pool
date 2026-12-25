@@ -1,5 +1,7 @@
 # data-pool V1.0
 
+[概要设计](docs/overview.md) · [详细设计](docs/design.md) · [使用说明](docs/usage.md)
+
 基于 Pheromone-mini e5f662eb99742148158d8026b299b164f43853a9。Linux amd64，Go 1.24.13，CGO，gcc。使用 make build、make vet、make test。测试需要允许本地 Unix Socket 和 memfd。
 
 ## 数据面
