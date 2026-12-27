@@ -1,8 +1,6 @@
-# data-pool V2.0 接口契约
+# data-pool V2.0 · 接口契约
 
-[详细设计](design.md) · [接口契约](interfaces.md) · [数据结构定义](models.md)
-
-设计基线为 main 的 f7e8ca9d。本文描述 V2.0 目标行为，现有 V1.0 程序尚未实现。
+[本仓目录](README.md) · [接口契约](interfaces.md) · [数据结构](models.md)
 
 ## 业务与存储接口
 
@@ -42,3 +40,34 @@ Put 接受具名结构体或非空指针，Get 的 dst 必须是同名结构体�
 | 未知 | 未知 | COMMIT_UNKNOWN 或传输断开 | 以 request_id 查询日志和存储记录，不推断未执行 |
 
 COMMIT_UNKNOWN 使用错误帧，省略布尔结果。false/true 为协议错误。旧 OBJECT_RETAIN、OBJECT_RELEASE 退出 V2.0 调用链，旧协议连接返回 VERSION_MISMATCH。读取失败区分 INVALID_REF、TYPE_MISMATCH、OBJECT_NOT_FOUND、OBJECT_EXPIRED 和 STORAGE_UNAVAILABLE。更新 NotifyError.Error() 和日志，禁止引用已删除的 ObjRef.ID。
+## 调用示例与确认边界
+
+```go
+ref, err := sdk.Put(&input)
+if err != nil {
+    var pending *datasdk.NotifyError
+    if errors.As(err, &pending) {
+        // 保留引用和会话，等待结果或核查日志
+        return waitForSession(input.SessionID, ref)
+    }
+    return err
+}
+var dst SessionDataA
+return sdk.Get(&ref, &dst)
+```
+
+```mermaid
+sequenceDiagram
+participant A as 调用者
+participant P as Pool
+participant N as 调度器
+A->>P: PUT_OBJECT
+P->>N: 成功存储后发送事件
+N--xP: ACK 丢失
+P-->>A: Committed 真 Notified 假
+A->>A: 保留会话 不重写
+```
+
+SDK 多调用者分别生成 request_id。PUT 不提供重试幂等，GET 可在剩余截止内重复读取同一不可变键。单槽只限制通知并发，不串行化独立读取。Store.Get 遇到中途断流返回 STORAGE_UNAVAILABLE。List 失败跳过本轮剩余页并记告警。Delete 目标已不存在视为成功。
+
+握手与订阅按连接建立，心跳失败后重连且不重放事件。所有请求沿用调用方 context，通知超时见 [配置](configuration.md)。具体请求、响应及生命周期见 [模型](models.md)。
