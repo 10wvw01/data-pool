@@ -68,6 +68,8 @@ P-->>A: Committed 真 Notified 假
 A->>A: 保留会话 不重写
 ```
 
+*ACK 丢失时对象已经写入。调用方保留会话等待结果，避免重复提交。*
+
 SDK 多调用者分别生成 request_id。PUT 不提供重试幂等，GET 可在剩余截止内重复读取同一不可变键。单槽只限制通知并发，不串行化独立读取。Store.Get 遇到中途断流返回 STORAGE_UNAVAILABLE。List 失败跳过本轮剩余页并记告警。Delete 目标已不存在视为成功。
 
 握手与订阅按连接建立，心跳失败后重连且不重放事件。所有请求沿用调用方 context，通知超时见 [配置](configuration.md)。具体请求、响应及生命周期见 [模型](models.md)。
