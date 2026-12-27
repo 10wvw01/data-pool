@@ -4,6 +4,8 @@
 
 共享类型 [ObjRef、SourceContext、EventDTO](https://github.com/10wvw01/node-scheduler/blob/feature/v2.0/docs/v2.0/models.md) 由 node-scheduler/common 发布。以下只列本仓拥有的类型和使用约束。
 
+写入、读取和事件确认用同一份对象引用关联。数据池还保存对象大小、写入时间和有效期，用来检查读取是否完整、对象是否已经过期。
+
 ## 本地协议载荷
 
 ```go
@@ -58,7 +60,7 @@ Metadata --> ObjRef : 对应同一存储键
 | Request 的 object_type、source、data | SDK → Pool | 类型已登记，source 保留来源身份，data 是 JSON 字节 |
 | Response 的 obj_ref | Pool → SDK | 确认存储时必填，失败无引用，未知使用错误帧 |
 | Metadata | 写入 Pool → 任意读取节点与扫描器 | SizeBytes 非负，TTLSeconds 正整数，LastModified 来自存储端 |
-| EventAck | Scheduler → 订阅槽 | 同一连接和 request_id，仅匹配当前事件，拒绝时 code 必填 |
+| EventAck | 调度器 → 数据池订阅连接 | 同一连接和 request_id，仅匹配当前事件，拒绝时 code 必填 |
 | Page | 存储适配器 → 清理线程 | Items 可空，Next 只用于当前遍历 |
 
 ## GET_OBJECT 示例
