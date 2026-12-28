@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/10wvw01/data-pool/internal/binding"
+
 	model "github.com/10wvw01/node-scheduler/common/model"
 	"log"
 	"reflect"
@@ -18,15 +18,15 @@ type NotifyError struct {
 	Cause  error
 }
 type DataSDK struct {
-	ctx      context.Context
-	client   binding.Client
-	app, pid string
+	ctx    context.Context
+	client client
+	app    string
+	source model.SourceContext
 }
 
-func init() {
-	binding.Register(func(ctx context.Context, c binding.Client, a, p string) any { return &DataSDK{ctx, c, a, p} })
+func (e *NotifyError) Error() string {
+	return fmt.Sprintf("NOTIFY_ERROR %s: %v", e.ObjRef.Bucket+"/"+e.ObjRef.ObjectKey, e.Cause)
 }
-func (e *NotifyError) Error() string { return fmt.Sprintf("NOTIFY_ERROR %s: %v", e.ObjRef.ID, e.Cause) }
 func (e *NotifyError) Unwrap() error { return e.Cause }
 func name(v any, ptr bool) string {
 	t := reflect.TypeOf(v)
@@ -47,7 +47,7 @@ func name(v any, ptr bool) string {
 	return t.Name()
 }
 func (s *DataSDK) check() error {
-	if s == nil || s.ctx == nil || s.client == nil || s.app == "" || s.pid == "" {
+	if s == nil || s.ctx == nil || s.app == "" || !s.source.Valid() {
 		return errors.New("DATA_POOL_UNAVAILABLE")
 	}
 	return s.ctx.Err()
@@ -66,15 +66,15 @@ func (s *DataSDK) Put(obj any) (ObjRef, error) {
 	if e != nil {
 		return zero, fmt.Errorf("INVALID_OBJECT: %w", e)
 	}
-	id, e := s.client.Put(s.ctx, s.app, s.pid, typ, b)
-	if id == "" {
+	ref, e := s.client.Put(s.ctx, s.app, s.source, typ, b)
+	if !ref.Valid() {
 		if e == nil {
 			e = errors.New("INVALID_RESPONSE")
 		}
 		return zero, e
 	}
-	ref := ObjRef{ID: id, Type: typ}
-	log.Printf("metric=put ns=%d ref=%s", time.Since(start), id)
+
+	log.Printf("metric=put ns=%d ref=%s", time.Since(start), ref.ObjectKey)
 	if e != nil {
 		return ref, &NotifyError{ref, e}
 	}
@@ -85,19 +85,21 @@ func (s *DataSDK) Get(ref *ObjRef, dst any) error {
 	if e := s.check(); e != nil {
 		return e
 	}
-	if ref == nil || ref.ID == "" || ref.Type == "" {
-		return errors.New("INVALID_OBJREF")
+	if ref == nil || !ref.Valid() {
+		return errors.New("INVALID_REF")
 	}
 	if name(dst, true) != ref.Type {
-		return errors.New("OBJECT_TYPE_MISMATCH")
+		return errors.New("TYPE_MISMATCH")
 	}
-	b, e := s.client.Get(s.ctx, s.app, ref.ID, ref.Type)
+	b, e := s.client.Get(s.ctx, s.app, *ref)
 	if e != nil {
 		return e
 	}
-	if e = json.Unmarshal(b, dst); e != nil {
+	tmp := reflect.New(reflect.TypeOf(dst).Elem())
+	if e = json.Unmarshal(b, tmp.Interface()); e != nil {
 		return fmt.Errorf("DECODE_ERROR: %w", e)
 	}
-	log.Printf("metric=get ns=%d ref=%s", time.Since(start), ref.ID)
+	reflect.ValueOf(dst).Elem().Set(tmp.Elem())
+	log.Printf("metric=get ns=%d ref=%s", time.Since(start), ref.ObjectKey)
 	return nil
 }

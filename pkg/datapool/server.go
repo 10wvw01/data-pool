@@ -2,240 +2,279 @@ package datapool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/10wvw01/node-scheduler/common/app"
 	"github.com/10wvw01/node-scheduler/common/config"
+	c "github.com/10wvw01/node-scheduler/common/contract"
 	"github.com/10wvw01/node-scheduler/common/ipc"
-	a "github.com/10wvw01/node-scheduler/common/model"
 	"log"
+	"os"
+	"path"
+	"regexp"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-type Server struct {
-	Arena                                      *Arena
-	App                                        *app.App
-	Settings                                   config.Service
-	pending                                    chan struct{}
-	readingACK                                 bool
-	sub                                        sync.Mutex
-	link                                       *ipc.Link
-	acks                                       chan ipc.Frame
-	puts, gets, failed, pressure, full, notify atomic.Uint64
+type Config struct {
+	Endpoint string `json:"endpoint"`
+	TLS      bool   `json:"use_tls"`
+	Bucket   string `json:"bucket"`
+	Prefix   string `json:"prefix"`
+	TTL      int64  `json:"ttl_seconds"`
+	Cleanup  bool   `json:"cleanup_enabled"`
+	Scan     int64  `json:"scan_interval_seconds"`
+	Grace    int64  `json:"delete_grace_seconds"`
+	Ack      int64  `json:"event_ack_timeout_ms"`
 }
 
-func (s *Server) Run(ctx context.Context) error {
-	log.Printf("pool_epoch=%s config_sha256=%s", s.Arena.epoch, s.App.SHA)
-	go func() {
-		t := time.NewTicker(s.Settings.Reap)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-t.C:
-				u, n, o, l, r, x := s.Arena.Reap(now)
-				stats := s.Stats()
-				log.Printf("used=%d free=%d largest=%d objects=%d owners=%d reclaimed=%d expired_owners=%d pending=%t puts=%d gets=%d errors=%d pressure=%d full=%d notify_errors=%d", u, s.Settings.Capacity-HeaderSize-u, l, n, o, r, x, s.busy(), stats.Puts, stats.Gets, stats.Errors, stats.Backpressure, stats.Full, stats.NotifyErrors)
-			}
-		}
-	}()
-	return ipc.Serve(ctx, s.Settings, s.Settings.Pool, s.handle)
+func Load(file string, s config.Service) (Config, error) {
+	var p Config
+	b, e := os.ReadFile(file)
+	if e != nil {
+		return p, e
+	}
+	budget := config.Duration("CALLBACK_BUDGET", 5*time.Second)
+	skew := config.Duration("CLOCK_SKEW", time.Second)
+	if json.Unmarshal(b, &p) != nil || p.Endpoint == "" || p.Bucket == "" || !strings.HasSuffix(p.Prefix, "/") || strings.HasPrefix(p.Prefix, "/") || path.Clean(p.Prefix)+"/" != p.Prefix || strings.Contains(p.Prefix, "..") || p.TTL <= int64((budget+skew)/time.Second) || p.TTL > 1<<32 || p.Scan <= 0 || p.Scan > 1<<32 || p.Grace > 1<<32 || p.Grace < int64((s.RPC+skew+time.Second-1)/time.Second) || p.Ack <= 0 || p.Ack >= s.RPC.Milliseconds() {
+		return p, errors.New("INVALID_POOL_CONFIG")
+	}
+	return p, nil
 }
-func (s *Server) handle(l ipc.Link, f ipc.Frame) (v any, e error) {
-	defer func() {
-		if e != nil && e != ipc.Handled {
-			s.failed.Add(1)
+
+type subscriber struct {
+	l    ipc.Link
+	acks chan ipc.Frame
+}
+type Server struct {
+	Settings config.Service
+	App      *app.App
+	Store    Store
+	Config
+	mu       sync.Mutex
+	sub      *subscriber
+	busy     bool
+	stopping bool
+	drain    context.CancelFunc
+	writes   sync.WaitGroup
+}
+
+func (s *Server) trigger(t string) (app.Trigger, bool) {
+	for _, o := range s.App.Objects {
+		if o.Type == t {
+			return o.Event, true
 		}
+	}
+	return app.Trigger{}, false
+}
+
+var uuid = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+func (s *Server) valid(r ObjRef) bool {
+	_, ok := s.trigger(r.Type)
+	prefix := s.Prefix + r.Type + "/"
+	return ok && r.Bucket == s.Bucket && strings.HasPrefix(r.ObjectKey, prefix) && uuid.MatchString(strings.TrimPrefix(r.ObjectKey, prefix))
+}
+func (s *Server) subscribe(ctx context.Context, l ipc.Link, f ipc.Frame) (any, error) {
+	var q ipc.PoolHello
+	if f.Decode(&q) != nil || q.SHA != s.App.SHA {
+		return nil, errors.New("CONFIG_MISMATCH")
+	}
+	sub := &subscriber{l, make(chan ipc.Frame, 1)}
+	s.mu.Lock()
+	if s.sub != nil {
+		s.mu.Unlock()
+		return nil, errors.New("ALREADY_SUBSCRIBED")
+	}
+	e := l.WriteFrame(f.Reply(ipc.PoolHello{App: s.App.Name, SHA: s.App.SHA, Ready: true, Subscribed: true}, nil))
+	if e == nil {
+		l.SetDeadline(time.Time{})
+		s.sub = sub
+	}
+	s.mu.Unlock()
+	if e != nil {
+		return nil, ipc.Handled
+	}
+	defer func() { s.mu.Lock(); s.sub = nil; s.mu.Unlock(); close(sub.acks) }()
+	stop := context.AfterFunc(ctx, func() { l.Close() })
+	defer stop()
+	for {
+		a, e := l.ReadFrame()
+		if e != nil {
+			return nil, ipc.Handled
+		}
+		select {
+		case sub.acks <- a:
+		default:
+			return nil, ipc.Handled
+		}
+	}
+}
+func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
+	var q ipc.PutObjectRequest
+	if f.Decode(&q) != nil || !q.Source.Valid() || len(q.Data) > s.Settings.Object || !json.Valid(q.Data) || !strings.HasPrefix(strings.TrimSpace(string(q.Data)), "{") {
+		return nil, errors.New("INVALID_OBJECT")
+	}
+	event, ok := s.trigger(q.ObjectType)
+	if !ok {
+		return nil, errors.New("INVALID_OBJECT")
+	}
+	s.mu.Lock()
+	sub := s.sub
+	if s.stopping || s.busy || sub == nil {
+		s.mu.Unlock()
+		return nil, errors.New("EVENT_BACKPRESSURE")
+	}
+	s.writes.Add(1)
+	defer s.writes.Done()
+	s.busy = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.busy = false; s.mu.Unlock() }()
+	r := ObjRef{Bucket: s.Bucket, ObjectKey: s.Prefix + q.ObjectType + "/" + c.ID(), Type: q.ObjectType}
+	h := Metadata{AppName: s.App.Name, ObjectType: q.ObjectType, RequestID: f.RequestID, TTLSeconds: s.TTL}
+	if e := s.Store.Put(ctx, r, q.Data, h); e != nil {
+		return nil, e
+	}
+	ev := ipc.EventDTO{AppName: s.App.Name, Category: event.Category, Type: event.Type, Objs: []ObjRef{r}, Source: q.Source}
+	out := ipc.PutObjectResponse{Committed: true, ObjRef: &r}
+	defer func() {
+		log.Printf("committed=true notified=%t request=%s bucket=%s key=%s type=%s source=%+v", out.Notified, f.RequestID, r.Bucket, r.ObjectKey, r.Type, q.Source)
 	}()
-	if f.AppName != s.App.Name && !(f.Type == "DP_HELLO" && f.AppName == "") {
+	timeout := time.Duration(s.Ack) * time.Millisecond
+	sub.l.SetWriteDeadline(time.Now().Add(timeout))
+	if sub.l.WriteFrame(ipc.New("EVENT", f.RequestID, s.App.Name, ev)) == nil {
+		select {
+		case a := <-sub.acks:
+			var ack ipc.EventAckDTO
+			if a.RequestID == f.RequestID && a.AppName == s.App.Name && a.Type == "EVENT_ACK" && a.Error == nil && a.Decode(&ack) == nil && ack.Category == ev.Category && ack.Type == ev.Type && ack.ObjRef == r {
+				if ack.Accepted {
+					out.Notified = true
+					return out, nil
+				}
+				if ack.Code != "" {
+					return out, errors.New(ack.Code)
+				}
+			}
+		case <-time.After(timeout):
+		case <-ctx.Done():
+		}
+	}
+	sub.l.Close()
+	return out, errors.New("NOTIFY_ERROR")
+}
+func (s *Server) metadata(r ObjRef, h Metadata) bool {
+	return h.AppName == s.App.Name && h.ObjectType == r.Type && h.RequestID != "" && h.TTLSeconds > 0 && h.TTLSeconds <= 1<<32 && !h.LastModified.IsZero()
+}
+func (s *Server) handle(ctx context.Context, l ipc.Link, f ipc.Frame) (any, error) {
+	if f.AppName != s.App.Name && !(f.AppName == "" && f.Type == "DP_HELLO") {
 		return nil, errors.New("APP_SCOPE_MISMATCH")
 	}
-	invalid := errors.New("INVALID_ARGUMENT")
+	if f.Type == "SUBSCRIBE_EVENTS" {
+		return s.subscribe(ctx, l, f)
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.Settings.RPC)
+	defer cancel()
 	switch f.Type {
-	case "DP_HELLO", "DP_HEARTBEAT", "SUBSCRIBE_EVENTS":
-		var h ipc.Hello
-		if f.Decode(&h) != nil {
-			return nil, invalid
-		}
-		if (h.SHA != "" || f.Type == "SUBSCRIBE_EVENTS") && h.SHA != s.App.SHA {
-			return nil, errors.New("APP_CONFIG_MISMATCH")
-		}
-		out := ipc.Hello{SHA: s.App.SHA, Epoch: s.Arena.epoch, App: s.App.Name, Ready: true}
-		if f.Type != "SUBSCRIBE_EVENTS" {
-			return out, nil
-		}
-		return nil, s.subscribe(l, f.Reply(out, nil))
+	case "DP_HELLO", "DP_HEARTBEAT":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return ipc.PoolHello{App: s.App.Name, SHA: s.App.SHA, Ready: true, Subscribed: s.sub != nil}, nil
 	case "PUT_OBJECT":
-		var req ipc.PutObjectRequest
-		if f.Decode(&req) != nil || req.AppName != f.AppName || req.RequestID != f.RequestID || req.SourcePID == nil || req.SourcePID.ProcessID == "" || len(req.Data) == 0 || len(req.Data) > s.Settings.Object {
-			return nil, invalid
-		}
-		return s.put(req)
+		return s.put(ctx, f)
 	case "GET_OBJECT":
-		var req ipc.GetObjectRequest
-		if f.Decode(&req) != nil || req.AppName != f.AppName || req.RequestID != f.RequestID {
-			return nil, invalid
+		var q ipc.GetObjectRequest
+		if f.Decode(&q) != nil || !s.valid(q.ObjRef) {
+			return nil, errors.New("INVALID_REF")
 		}
-		b, e := s.Arena.Read(req.ObjRef)
+		start := time.Now()
+		b, h, e := s.Store.Get(ctx, q.ObjRef)
 		if e != nil {
 			return nil, e
 		}
-		s.gets.Add(1)
-		return ipc.GetObjectResponse{RequestID: f.RequestID, ObjectType: req.ObjRef.Type, Data: b}, nil
-	case "OBJECT_RETAIN", "OBJECT_RELEASE":
-		var o ipc.Owner
-		if f.Decode(&o) != nil || o.ID == "" || (o.Kind != "TASK" && o.Kind != "MESSAGE") {
-			return nil, invalid
+		if !s.metadata(q.ObjRef, h) {
+			return nil, errors.New("TYPE_MISMATCH")
 		}
-		return nil, s.Arena.Owner(o, f.Type == "OBJECT_RETAIN")
+		if !start.Before(h.LastModified.Add(time.Duration(h.TTLSeconds) * time.Second)) {
+			return nil, errors.New("OBJECT_EXPIRED")
+		}
+		if int64(len(b)) != h.SizeBytes || !json.Valid(b) {
+			return nil, errors.New("STORAGE_UNAVAILABLE")
+		}
+		return ipc.GetObjectResponse{ObjectType: h.ObjectType, Data: b}, nil
 	}
 	return nil, errors.New("UNKNOWN_MESSAGE_TYPE")
 }
-func (s *Server) subscribe(l ipc.Link, reply ipc.Frame) error {
-	s.sub.Lock()
-	if s.link != nil {
-		s.link.Close()
+func (s *Server) Sweep(ctx context.Context, now time.Time) error {
+	if !s.Cleanup {
+		return nil
 	}
-	ch := make(chan ipc.Frame, 1)
-	s.link = &l
-	s.acks = ch
-	e := l.WriteFrame(reply)
-	l.SetDeadline(time.Time{})
-	s.sub.Unlock()
-	defer func() {
-		close(ch)
-		s.sub.Lock()
-		if s.link == &l {
-			s.link = nil
-		}
-		s.sub.Unlock()
-	}()
-	for e == nil && ackReadable(&l, true) {
-		// Publish the handoff before consuming bytes. A competing reservation
-		// either sees them on the socket or observes readingACK under sub.
-		s.sub.Lock()
-		if s.link != &l || s.pending == nil || s.readingACK {
-			s.sub.Unlock()
-			break
-		}
-		s.readingACK = true
-		s.sub.Unlock()
-		var ack ipc.Frame
-		ack, e = l.ReadFrame()
+	for after := ""; ; {
+		p, e := s.Store.List(ctx, s.Prefix, after)
 		if e != nil {
-			break
+			return e
 		}
-		select {
-		case ch <- ack:
-		default:
-			return ipc.Handled
-		}
-	}
-	return ipc.Handled
-}
-func (s *Server) deliver(event ipc.EventDTO) bool {
-	s.sub.Lock()
-	l, ch := s.link, s.acks
-	s.sub.Unlock()
-	if l == nil {
-		return false
-	}
-	deadline := time.Now().Add(s.Settings.Event)
-	l.SetWriteDeadline(deadline)
-	if l.WriteFrame(ipc.New("EVENT_NOTIFY", "", event.AppName, event)) == nil {
-		select {
-		case ack := <-ch:
-			var x ipc.EventAckDTO
-			if ack.Type == "EVENT_ACK" && ack.AppName == event.AppName && ack.Error == nil && ack.Decode(&x) == nil && x.ObjRef == event.Objs[0] {
-				return true
+		for _, r := range p.Items {
+			if !s.valid(r) {
+				continue
 			}
-		case <-time.After(time.Until(deadline)):
+			var h Metadata
+			if st, ok := s.Store.(*MinIOStore); ok {
+				h, e = st.stat(ctx, r)
+			} else {
+				_, h, e = s.Store.Get(ctx, r)
+			}
+			if e != nil {
+				log.Print(e)
+				continue
+			}
+			if s.metadata(r, h) && !now.Before(h.LastModified.Add(time.Duration(h.TTLSeconds+s.Grace)*time.Second)) {
+				e = s.Store.Delete(ctx, r)
+				log.Printf("delete=%s err=%v", r.ObjectKey, e)
+			}
 		}
-	}
-	l.Close()
-	return false
-}
-func (s *Server) busy() bool {
-	s.sub.Lock()
-	defer s.sub.Unlock()
-	return s.pending != nil
-}
-
-// A complete ACK may be waiting in the kernel or being validated. In either
-// case finish that slot first. Never wait for more bytes or queue a Put.
-func (s *Server) reserve() bool {
-	s.sub.Lock()
-	defer s.sub.Unlock()
-	if done := s.pending; done != nil {
-		if !s.readingACK && (s.link == nil || !ackReadable(s.link, false)) {
-			return false
+		if p.Next == "" {
+			return nil
 		}
-		s.sub.Unlock()
-		<-done
-		s.sub.Lock()
-		if s.pending != nil {
-			return false
-		}
+		after = p.Next
 	}
-	s.pending = make(chan struct{})
-	return true
 }
-
-func (s *Server) release() {
-	s.sub.Lock()
-	close(s.pending)
-	s.pending = nil
-	s.readingACK = false
-	s.sub.Unlock()
-}
-
-func (s *Server) put(req ipc.PutObjectRequest) (ipc.PutObjectResponse, error) {
-	out := ipc.PutObjectResponse{RequestID: req.RequestID}
-	var rule app.Trigger
-	for _, o := range s.App.Objects {
-		if o.Type == req.ObjectType {
-			rule = o.Event
-			break
-		}
+func (s *Server) Run(ctx context.Context) error {
+	if s.Cleanup {
+		go func() {
+			t := time.NewTicker(time.Duration(s.Scan) * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-t.C:
+					if e := s.Sweep(ctx, now); e != nil {
+						log.Print(e)
+					}
+				}
+			}
+		}()
 	}
-	if rule.Type == "" {
-		return out, errors.New("OBJECT_TYPE_NOT_REGISTERED")
-	}
-	if !s.reserve() {
-		s.pressure.Add(1)
-		return out, errors.New("EVENT_BACKPRESSURE")
-	}
-	start := time.Now()
-	ref, e := s.Arena.Store(req.ObjectType, req.Data)
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	s.drain = cancel
+	e := ipc.Serve(ctx, s.Settings, s.Settings.Pool, func(l ipc.Link, f ipc.Frame) (any, error) { return s.handle(work, l, f) })
 	if e != nil {
-		s.full.Add(1)
-		s.release()
-		return out, e
+		cancel()
+		return e
 	}
-	store := time.Since(start)
-	start = time.Now()
-	ev := ipc.EventDTO{AppName: req.AppName, Category: rule.Category, Type: rule.Type, Objs: []a.ObjRef{ref}, Pid: req.SourcePID, PoolEpoch: s.Arena.epoch}
-	build := time.Since(start)
-	start = time.Now()
-	out.ObjRef = ref
-	out.Committed = true
-	out.Notified = s.deliver(ev)
-	elapsed := time.Since(start)
-	s.Arena.Owner(ipc.Owner{Kind: "EVENT", ID: ref.ID, Ref: ref}, false)
-	s.release()
-	s.puts.Add(1)
-	log.Printf("metric=store ns=%d ref=%s\nmetric=build ns=%d ref=%s\nmetric=notify ns=%d ref=%s ack=%t", store, ref.ID, build, ref.ID, elapsed, ref.ID, out.Notified)
-	if !out.Notified {
-		s.notify.Add(1)
-		return out, errors.New("NOTIFY_ERROR")
-	}
-	return out, nil
+	go func() { <-ctx.Done(); s.Shutdown() }()
+	return nil
 }
-
-type Stats struct{ Puts, Gets, Errors, Backpressure, Full, NotifyErrors uint64 }
-
-func (s *Server) Stats() Stats {
-	return Stats{s.puts.Load(), s.gets.Load(), s.failed.Load(), s.pressure.Load(), s.full.Load(), s.notify.Load()}
+func (s *Server) Shutdown() {
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.writes.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(s.Settings.RPC):
+	}
+	s.drain()
 }

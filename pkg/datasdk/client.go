@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/10wvw01/data-pool/internal/binding"
+	"log"
+
 	"github.com/10wvw01/node-scheduler/common/config"
 	c "github.com/10wvw01/node-scheduler/common/contract"
 	"github.com/10wvw01/node-scheduler/common/ipc"
@@ -15,8 +16,8 @@ import (
 
 type client struct{ config.Service }
 
-func New(ctx context.Context, s config.Service, app, pid string) *DataSDK {
-	return binding.New(ctx, client{s}, app, pid).(*DataSDK)
+func New(ctx context.Context, s config.Service, app string, source a.SourceContext) *DataSDK {
+	return &DataSDK{ctx, client{s}, app, source}
 }
 func (p client) call(ctx context.Context, f ipc.Frame, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, p.Service.SDK)
@@ -31,29 +32,31 @@ func (p client) call(ctx context.Context, f ipc.Frame, out any) error {
 	}
 	return err
 }
-func (p client) Put(ctx context.Context, app, pid, typ string, b []byte) (string, error) {
+func (p client) Put(ctx context.Context, app string, source a.SourceContext, typ string, b []byte) (ObjRef, error) {
 	if len(b) > p.Object {
-		return "", errors.New("INVALID_OBJECT")
+		return ObjRef{}, errors.New("INVALID_OBJECT")
 	}
 	id := c.ID()
 	var out ipc.PutObjectResponse
-	err := p.call(ctx, ipc.New("PUT_OBJECT", id, app, ipc.PutObjectRequest{RequestID: id, AppName: app, ObjectType: typ, SourcePID: &a.PID{ProcessID: pid}, Data: b}), &out)
-	if !out.Committed || out.RequestID != id || out.ObjRef.Type != typ || out.ObjRef.ID == "" {
-		if err == nil {
+	err := p.call(ctx, ipc.New("PUT_OBJECT", id, app, ipc.PutObjectRequest{Source: source, ObjectType: typ, Data: b}), &out)
+	if err != nil {
+		log.Printf("request=%s put_error=%v", id, err)
+	}
+	if !out.Committed || out.ObjRef == nil || !out.ObjRef.Valid() || out.ObjRef.Type != typ {
+		if err == nil || out.Notified {
 			err = errors.New("INVALID_RESPONSE")
 		}
-		return "", err
+		return ObjRef{}, err
 	}
 	if !out.Notified && err == nil {
 		err = errors.New("NOTIFY_ERROR")
 	}
-	return out.ObjRef.ID, err
+	return *out.ObjRef, err
 }
-func (p client) Get(ctx context.Context, app, id, typ string) ([]byte, error) {
-	req := c.ID()
+func (p client) Get(ctx context.Context, app string, r ObjRef) ([]byte, error) {
 	var out ipc.GetObjectResponse
-	err := p.call(ctx, ipc.New("GET_OBJECT", req, app, ipc.GetObjectRequest{RequestID: req, AppName: app, ObjRef: a.ObjRef{ID: id, Type: typ}}), &out)
-	if err == nil && (out.RequestID != req || out.ObjectType != typ || len(out.Data) > p.Object) {
+	err := p.call(ctx, ipc.Request("GET_OBJECT", app, ipc.GetObjectRequest{ObjRef: r}), &out)
+	if err == nil && (out.ObjectType != r.Type || len(out.Data) > p.Object || len(out.Data) == 0) {
 		return nil, errors.New("INVALID_RESPONSE")
 	}
 	return out.Data, err

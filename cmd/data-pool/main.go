@@ -18,15 +18,19 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	r, e := datapool.Open(s.Capacity, s.TTL)
+	p, e := datapool.Load(config.Env("DATA_POOL_CONFIG_PATH", "/opt/pheromone/config/pool.json"), s)
 	if e != nil {
 		log.Fatal(e)
 	}
-	defer r.Close()
-	dp := datapool.Server{Arena: r, Settings: s, App: a}
+	r, e := datapool.Open(ctx, p.Endpoint, p.Bucket, p.TLS, s.Object)
+	if e != nil {
+		log.Fatal(e)
+	}
+	dp := datapool.Server{Store: r, Config: p, Settings: s, App: a}
 	if e = dp.Run(ctx); e != nil {
 		log.Fatal(e)
 	}
 	config.Health(ctx, func() bool { return true })
 	<-ctx.Done()
+	dp.Shutdown()
 }
