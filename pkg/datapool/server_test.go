@@ -62,44 +62,25 @@ func TestMinIO(t *testing.T) {
 		}
 		return cancel
 	}
+	events := make(chan ipc.EventDTO, 2)
+	a.Publish = func(_ context.Context, id, digest string, ev ipc.EventDTO) error {
+		if id == "" || digest != a.App.SHA { return errors.New("bad event") }
+		events <- ev
+		return nil
+	}
+	b.Publish = a.Publish
 	stop := start(a)
 	defer stop()
 	stopB := start(b)
 	src := m.SourceContext{Node: m.NodeRef{NodeID: "a", Epoch: c.ID()}, RuntimeID: "rt", ProcessID: c.ID()}
 	writer := datasdk.New(ctx, a.Settings, "app", src)
 	reader := datasdk.New(ctx, b.Settings, "app", src)
-	if _, e = writer.Put(Sample{1}); e == nil || e.Error() != "EVENT_BACKPRESSURE" {
-		t.Fatal(e)
-	}
-	l, e := ipc.Dial(ctx, a.Settings, a.Settings.Pool)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer l.Close()
-	l.SetDeadline(time.Now().Add(10 * time.Second))
-	if e = l.Exchange(ipc.Request("SUBSCRIBE_EVENTS", "app", ipc.PoolHello{SHA: a.App.SHA}), nil); e != nil {
-		t.Fatal(e)
-	}
-	done := make(chan error, 1)
-	go func() {
-		f, e := l.ReadFrame()
-		var ev ipc.EventDTO
-		if e != nil || f.Type != "EVENT" || f.Decode(&ev) != nil || ev.Source != src {
-			done <- errors.New("bad event")
-			return
-		}
-		if _, e = writer.Put(Sample{5}); e == nil || e.Error() != "EVENT_BACKPRESSURE" {
-			done <- errors.New("missing backpressure")
-			return
-		}
-		done <- l.WriteFrame(f.Reply(ipc.EventAckDTO{Category: ev.Category, Type: ev.Type, ObjRef: ev.Objs[0], Accepted: true}, nil))
-	}()
 	r, e := writer.Put(Sample{42})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = <-done; e != nil {
-		t.Fatal(e)
+	if e != nil { t.Fatal(e) }
+	select {
+	case ev := <-events:
+		if ev.Source != src || len(ev.Objs) != 1 || ev.Objs[0] != r { t.Fatal(ev) }
+	case <-time.After(time.Second): t.Fatal("event missing")
 	}
 	if e = a.Store.Put(ctx, r, []byte("{}"), Metadata{TTLSeconds: 1}); e == nil {
 		t.Fatal("overwrite")
@@ -114,19 +95,21 @@ func TestMinIO(t *testing.T) {
 	stopB()
 	b = fixture(t)
 	b.Prefix = a.Prefix
+	b.Publish = a.Publish
 	defer start(b)()
 	reader = datasdk.New(ctx, b.Settings, "app", src)
 	check()
+	// A distinct server instance is used so the test never races a live publisher field.
+	stop()
+	a = fixture(t)
+	a.Prefix = b.Prefix
+	a.Publish = func(context.Context, string, string, ipc.EventDTO) error { return errors.New("broker unavailable") }
+	defer start(a)()
+	writer = datasdk.New(ctx, a.Settings, "app", src)
 	lost, e := writer.Put(Sample{3})
 	var ne *datasdk.NotifyError
 	if !errors.As(e, &ne) || ne.ObjRef != lost {
 		t.Fatal(e)
-	}
-	if f, e := l.ReadFrame(); e != nil || f.Type != "EVENT" {
-		t.Fatal(f, e)
-	}
-	if _, e = l.ReadFrame(); e == nil {
-		t.Fatal("redelivery")
 	}
 	page, e := a.Store.List(ctx, a.Prefix, "")
 	if e != nil || len(page.Items) != 2 {

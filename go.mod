@@ -7,6 +7,7 @@ toolchain go1.24.13
 require golang.org/x/sys v0.33.0 // indirect
 
 require (
+	github.com/segmentio/kafka-go v0.4.49
 	github.com/10wvw01/node-scheduler/common v0.0.0-20261228003322-069afaae12c7
 	github.com/minio/minio-go/v7 v7.0.95
 )

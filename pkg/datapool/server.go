@@ -37,24 +37,21 @@ func Load(file string, s config.Service) (Config, error) {
 	}
 	budget := config.Duration("CALLBACK_BUDGET", 5*time.Second)
 	skew := config.Duration("CLOCK_SKEW", time.Second)
-	if json.Unmarshal(b, &p) != nil || p.Endpoint == "" || p.Bucket == "" || !strings.HasSuffix(p.Prefix, "/") || strings.HasPrefix(p.Prefix, "/") || path.Clean(p.Prefix)+"/" != p.Prefix || strings.Contains(p.Prefix, "..") || p.TTL <= int64((budget+skew)/time.Second) || p.TTL > 1<<32 || p.Scan <= 0 || p.Scan > 1<<32 || p.Grace > 1<<32 || p.Grace < int64((s.RPC+skew+time.Second-1)/time.Second) || p.Ack <= 0 || p.Ack >= s.RPC.Milliseconds() {
+	if json.Unmarshal(b, &p) != nil || p.Endpoint == "" || p.Bucket == "" || !strings.HasSuffix(p.Prefix, "/") || strings.HasPrefix(p.Prefix, "/") || path.Clean(p.Prefix)+"/" != p.Prefix || strings.Contains(p.Prefix, "..") || p.TTL <= int64((budget+skew)/time.Second) || p.TTL > 1<<32 || p.Scan <= 0 || p.Scan > 1<<32 || p.Grace > 1<<32 || p.Grace < int64((s.RPC+skew+time.Second-1)/time.Second) {
 		return p, errors.New("INVALID_POOL_CONFIG")
 	}
 	return p, nil
 }
 
-type subscriber struct {
-	l    ipc.Link
-	acks chan ipc.Frame
-}
+type EventPublisher func(context.Context, string, string, ipc.EventDTO) error
+
 type Server struct {
 	Settings config.Service
 	App      *app.App
 	Store    Store
 	Config
 	mu       sync.Mutex
-	sub      *subscriber
-	busy     bool
+	Publish  EventPublisher
 	stopping bool
 	drain    context.CancelFunc
 	writes   sync.WaitGroup
@@ -76,41 +73,6 @@ func (s *Server) valid(r ObjRef) bool {
 	prefix := s.Prefix + r.Type + "/"
 	return ok && r.Bucket == s.Bucket && strings.HasPrefix(r.ObjectKey, prefix) && uuid.MatchString(strings.TrimPrefix(r.ObjectKey, prefix))
 }
-func (s *Server) subscribe(ctx context.Context, l ipc.Link, f ipc.Frame) (any, error) {
-	var q ipc.PoolHello
-	if f.Decode(&q) != nil || q.SHA != s.App.SHA {
-		return nil, errors.New("CONFIG_MISMATCH")
-	}
-	sub := &subscriber{l, make(chan ipc.Frame, 1)}
-	s.mu.Lock()
-	if s.sub != nil {
-		s.mu.Unlock()
-		return nil, errors.New("ALREADY_SUBSCRIBED")
-	}
-	e := l.WriteFrame(f.Reply(ipc.PoolHello{App: s.App.Name, SHA: s.App.SHA, Ready: true, Subscribed: true}, nil))
-	if e == nil {
-		l.SetDeadline(time.Time{})
-		s.sub = sub
-	}
-	s.mu.Unlock()
-	if e != nil {
-		return nil, ipc.Handled
-	}
-	defer func() { s.mu.Lock(); s.sub = nil; s.mu.Unlock(); close(sub.acks) }()
-	stop := context.AfterFunc(ctx, func() { l.Close() })
-	defer stop()
-	for {
-		a, e := l.ReadFrame()
-		if e != nil {
-			return nil, ipc.Handled
-		}
-		select {
-		case sub.acks <- a:
-		default:
-			return nil, ipc.Handled
-		}
-	}
-}
 func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
 	var q ipc.PutObjectRequest
 	if f.Decode(&q) != nil || !q.Source.Valid() || len(q.Data) > s.Settings.Object || !json.Valid(q.Data) || !strings.HasPrefix(strings.TrimSpace(string(q.Data)), "{") {
@@ -121,16 +83,13 @@ func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
 		return nil, errors.New("INVALID_OBJECT")
 	}
 	s.mu.Lock()
-	sub := s.sub
-	if s.stopping || s.busy || sub == nil {
+	if s.stopping || s.Publish == nil {
 		s.mu.Unlock()
 		return nil, errors.New("EVENT_BACKPRESSURE")
 	}
 	s.writes.Add(1)
 	defer s.writes.Done()
-	s.busy = true
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.busy = false; s.mu.Unlock() }()
 	r := ObjRef{Bucket: s.Bucket, ObjectKey: s.Prefix + q.ObjectType + "/" + c.ID(), Type: q.ObjectType}
 	h := Metadata{AppName: s.App.Name, ObjectType: q.ObjectType, RequestID: f.RequestID, TTLSeconds: s.TTL}
 	if e := s.Store.Put(ctx, r, q.Data, h); e != nil {
@@ -141,37 +100,21 @@ func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
 	defer func() {
 		log.Printf("committed=true notified=%t request=%s bucket=%s key=%s type=%s source=%+v", out.Notified, f.RequestID, r.Bucket, r.ObjectKey, r.Type, q.Source)
 	}()
-	timeout := time.Duration(s.Ack) * time.Millisecond
-	sub.l.SetWriteDeadline(time.Now().Add(timeout))
-	if sub.l.WriteFrame(ipc.New("EVENT", f.RequestID, s.App.Name, ev)) == nil {
-		select {
-		case a := <-sub.acks:
-			var ack ipc.EventAckDTO
-			if a.RequestID == f.RequestID && a.AppName == s.App.Name && a.Type == "EVENT_ACK" && a.Error == nil && a.Decode(&ack) == nil && ack.Category == ev.Category && ack.Type == ev.Type && ack.ObjRef == r {
-				if ack.Accepted {
-					out.Notified = true
-					return out, nil
-				}
-				if ack.Code != "" {
-					return out, errors.New(ack.Code)
-				}
-			}
-		case <-time.After(timeout):
-		case <-ctx.Done():
-		}
+	// Notified now means Kafka acknowledged the record, not that the scheduler
+	// accepted or completed a task. A stored object is never blindly re-written.
+	if err := s.Publish(ctx, f.RequestID, s.App.SHA, ev); err != nil {
+		log.Printf("kafka publish request=%s error=%v", f.RequestID, err)
+		return out, errors.New("NOTIFY_ERROR")
 	}
-	sub.l.Close()
-	return out, errors.New("NOTIFY_ERROR")
+	out.Notified = true
+	return out, nil
 }
 func (s *Server) metadata(r ObjRef, h Metadata) bool {
 	return h.AppName == s.App.Name && h.ObjectType == r.Type && h.RequestID != "" && h.TTLSeconds > 0 && h.TTLSeconds <= 1<<32 && !h.LastModified.IsZero()
 }
-func (s *Server) handle(ctx context.Context, l ipc.Link, f ipc.Frame) (any, error) {
+func (s *Server) handle(ctx context.Context, _ ipc.Link, f ipc.Frame) (any, error) {
 	if f.AppName != s.App.Name && !(f.AppName == "" && f.Type == "DP_HELLO") {
 		return nil, errors.New("APP_SCOPE_MISMATCH")
-	}
-	if f.Type == "SUBSCRIBE_EVENTS" {
-		return s.subscribe(ctx, l, f)
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.Settings.RPC)
 	defer cancel()
@@ -179,7 +122,7 @@ func (s *Server) handle(ctx context.Context, l ipc.Link, f ipc.Frame) (any, erro
 	case "DP_HELLO", "DP_HEARTBEAT":
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return ipc.PoolHello{App: s.App.Name, SHA: s.App.SHA, Ready: true, Subscribed: s.sub != nil}, nil
+		return ipc.PoolHello{App: s.App.Name, SHA: s.App.SHA, Ready: true, Subscribed: false}, nil
 	case "PUT_OBJECT":
 		return s.put(ctx, f)
 	case "GET_OBJECT":
@@ -240,6 +183,7 @@ func (s *Server) Sweep(ctx context.Context, now time.Time) error {
 	}
 }
 func (s *Server) Run(ctx context.Context) error {
+	if s.Publish == nil { return errors.New("KAFKA_PUBLISHER_REQUIRED") }
 	if s.Cleanup {
 		go func() {
 			t := time.NewTicker(time.Duration(s.Scan) * time.Second)

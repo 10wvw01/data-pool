@@ -53,11 +53,7 @@ func (s *DataSDK) check() error {
 	return s.ctx.Err()
 }
 func (s *DataSDK) Put(obj any) (ObjRef, error) {
-	start := time.Now()
 	var zero ObjRef
-	if e := s.check(); e != nil {
-		return zero, e
-	}
 	typ := name(obj, false)
 	if typ == "" {
 		return zero, errors.New("INVALID_OBJECT")
@@ -66,6 +62,16 @@ func (s *DataSDK) Put(obj any) (ObjRef, error) {
 	if e != nil {
 		return zero, fmt.Errorf("INVALID_OBJECT: %w", e)
 	}
+	return s.PutRaw(typ, b)
+}
+
+// PutRaw is the framework-owned ingress API for a registered named JSON object.
+// It uses the same validation/storage/notification path as Put.
+func (s *DataSDK) PutRaw(typ string, b []byte) (ObjRef, error) {
+	start := time.Now()
+	var zero ObjRef
+	if e := s.check(); e != nil { return zero, e }
+	if typ == "" || !json.Valid(b) { return zero, errors.New("INVALID_OBJECT") }
 	ref, e := s.client.Put(s.ctx, s.app, s.source, typ, b)
 	if !ref.Valid() {
 		if e == nil {

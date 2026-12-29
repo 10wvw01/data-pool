@@ -26,7 +26,10 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	dp := datapool.Server{Store: r, Config: p, Settings: s, App: a}
+	publisher, e := datapool.OpenKafka(ctx, s.RPC)
+	if e != nil { log.Fatal(e) }
+	defer publisher.Close()
+	dp := datapool.Server{Store: r, Config: p, Settings: s, App: a, Publish: publisher.Publish}
 	if e = dp.Run(ctx); e != nil {
 		log.Fatal(e)
 	}

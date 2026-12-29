@@ -11,3 +11,6 @@ Put 返回引用和 NotifyError 时保留引用，等待业务结果并核对 re
 [V2.0 文档目录](docs/v2.0/README.md) · [详细设计](docs/v2.0/design.md) · [接口契约](docs/v2.0/interfaces.md) · [数据结构定义](docs/v2.0/models.md)
 
 [node-scheduler V2.0](https://github.com/10wvw01/node-scheduler/tree/feature/v2.0/docs/v2.0) · [business V2.0](https://github.com/10wvw01/business/tree/feature/v2.0/docs/v2.0)
+
+## Kafka 事件生产（V2.2 开发分支）
+必须设置 `KAFKA_BROKERS`、`KAFKA_EVENT_TOPIC`，例如 `kafka:9092`、`pool-events-node1`。启动检查 topic partition 0。PUT 保留 MinIO 存储，成功后同步发布事件到 Kafka；不再实现 IPC SUBSCRIBE_EVENTS。`Notified` 表示 Kafka broker 确认写入，不表示调度器已接收。MinIO 与 Kafka 不具备原子事务，NotifyError 仍保留 ObjRef，不自动重试 Put。
