@@ -52,6 +52,7 @@ type Server struct {
 	Config
 	mu       sync.Mutex
 	Publish  EventPublisher
+	shutdown sync.Once
 	stopping bool
 	drain    context.CancelFunc
 	writes   sync.WaitGroup
@@ -95,6 +96,7 @@ func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
 	if e := s.Store.Put(ctx, r, q.Data, h); e != nil {
 		return nil, e
 	}
+	c.Point("stored", "key=%s request=%s", r.ObjectKey, f.RequestID)
 	ev := ipc.EventDTO{AppName: s.App.Name, Category: event.Category, Type: event.Type, Objs: []ObjRef{r}, Source: q.Source}
 	out := ipc.PutObjectResponse{Committed: true, ObjRef: &r}
 	defer func() {
@@ -106,6 +108,7 @@ func (s *Server) put(ctx context.Context, f ipc.Frame) (any, error) {
 		log.Printf("kafka publish request=%s error=%v", f.RequestID, err)
 		return out, errors.New("NOTIFY_ERROR")
 	}
+	c.Point("published", "key=%s request=%s", r.ObjectKey, f.RequestID)
 	out.Notified = true
 	return out, nil
 }
@@ -183,7 +186,9 @@ func (s *Server) Sweep(ctx context.Context, now time.Time) error {
 	}
 }
 func (s *Server) Run(ctx context.Context) error {
-	if s.Publish == nil { return errors.New("KAFKA_PUBLISHER_REQUIRED") }
+	if s.Publish == nil {
+		return errors.New("KAFKA_PUBLISHER_REQUIRED")
+	}
 	if s.Cleanup {
 		go func() {
 			t := time.NewTicker(time.Duration(s.Scan) * time.Second)
@@ -211,6 +216,9 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 func (s *Server) Shutdown() {
+	s.shutdown.Do(s.drainWrites)
+}
+func (s *Server) drainWrites() {
 	s.mu.Lock()
 	s.stopping = true
 	s.mu.Unlock()
